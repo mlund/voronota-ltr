@@ -13,10 +13,10 @@ fn pose(rotation: [f64; 4], translation: [f64; 3]) -> RigidPose {
     RigidPose::new(rotation, translation).unwrap()
 }
 
-/// The same C++ voronota-lt reference as `contacts_only_two_body_reference`,
-/// with the second molecule given in its own frame.
+/// Same geometry and area as `contacts_only_two_body_reference`, with B
+/// given in its own frame and placed by the pose.
 #[test]
-fn two_body_reproduces_cpp_reference() {
+fn two_body_matches_contacts_only_reference() {
     let a = [Ball::new(0.0, 0.0, 0.0, 1.5), Ball::new(1.0, 0.0, 0.0, 1.5)];
     let b = [Ball::new(0.0, 0.0, 0.0, 2.0), Ball::new(1.0, 0.0, 0.0, 2.0)];
     let body = TwoBody::new(&a, &b, &[true; 2], &[true; 2], 1.4).unwrap();
