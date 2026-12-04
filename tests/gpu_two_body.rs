@@ -265,3 +265,21 @@ fn grazing_neighbour_plane_keeps_the_disc() {
     );
     assert_close(&pollster::block_on(gpu.areas(&poses)).unwrap(), &cpu);
 }
+
+/// V1: a protein pose (found by CI's proptest) whose small faces have contour
+/// points ~0.04 Å apart; merging them as coincident cut 1 % off the area.
+#[test]
+fn close_contour_points_are_not_merged() {
+    let (balls, selected) = protein();
+    let body = TwoBody::new(&balls, &balls, &selected, &selected, 1.4).unwrap();
+    let Some(gpu) = gpu(&body) else { return };
+    let pose = [RigidPose::new(
+        [0.285_686_042, -0.444_996_765, 0.569_312_708, -0.629_479_472],
+        [13.221_552_479, -7.778_561_231, -30.583_576_119],
+    )
+    .unwrap()];
+    assert_close(
+        &pollster::block_on(gpu.areas(&pose)).unwrap(),
+        &body.areas(&pose),
+    );
+}

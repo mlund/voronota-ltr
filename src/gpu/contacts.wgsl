@@ -307,8 +307,9 @@ fn cut_contour(pc: vec3<f32>, n: vec3<f32>, c_id: u32) {
     let right_r = cl[i_right];
     set_point(end, right_p, right_l, right_r);
 
+    // Coincident within EPS (a length), so the squared gap is held to EPS².
     let gap = cp[end] - cp[start];
-    if !(dot(gap, gap) - EPS > 0.0) {
+    if !(dot(gap, gap) - EPS * EPS > 0.0) {
         cr[start] = cr[end];
         remove_range(end, end + 1u);
     }
