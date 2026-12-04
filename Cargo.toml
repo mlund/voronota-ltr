@@ -1,6 +1,6 @@
 [package]
 name = "voronota-ltr"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 authors = ["Kliment Olechnovic", "Mikael Lund"]
@@ -20,6 +20,8 @@ crate-type = ["cdylib", "rlib"]
 default = ["serde"]
 serde = ["dep:serde", "dep:serde_json", "nalgebra/serde-serialize"]
 python = ["dep:pyo3", "dep:numpy"]
+# Contact areas of a two-body pose batch on the GPU (native and WebGPU).
+wgpu = ["dep:wgpu", "dep:bytemuck", "dep:futures-channel"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
@@ -31,9 +33,14 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py38"], optional = true }
 numpy = { version = "0.29", optional = true }
+wgpu = { version = "30", optional = true }
+bytemuck = { version = "1.21", features = ["derive"], optional = true }
+futures-channel = { version = "0.3", optional = true }
 
 [dev-dependencies]
 approx = "0.5"
+pollster = "0.4"
+proptest = "1"
 criterion = "0.8"
 pdbtbx = "0.12"
 rust-sasa = "0.9"
@@ -47,4 +54,8 @@ harness = false
 
 [[bench]]
 name = "sasa_comparison"
+harness = false
+
+[[bench]]
+name = "two_body"
 harness = false

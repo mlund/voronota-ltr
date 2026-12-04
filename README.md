@@ -17,6 +17,8 @@ Outputs inter-atom contact areas, solvent accessible surface (SAS) areas, and vo
 - [x] Explicit computed, empty, and unavailable cell measures
 - [x] Contacts-only mode (skips cells/SAS/volumes for ~30–50% speedup)
 - [x] Groupings to avoid internal contacts
+- [x] Contact area between two rigid bodies over many poses, optionally on a GPU (`wgpu`
+  feature; native or WebGPU in the browser)
 - [x] Parallel processing using Rayon - see benchmarks below
 - [x] PDB, mmCIF, and XYZR input formats with auto-detection
 - [x] Unit-tests and benchmarks carried over from the C++ side
@@ -97,6 +99,37 @@ for c in &contacts {
     println!("Contact {}-{}: area={:.2}", c.id_a, c.id_b, c.area);
 }
 ```
+
+### Two rigid bodies over many poses
+
+`TwoBody` sums the contact area between selected balls of two bodies, one value per pose of
+the second body. Every ball trims its neighbours' faces, but only faces between a selected ball
+of A and a selected ball of B count. Balls far from the other body are skipped; the areas are
+unchanged.
+
+```rust
+use voronota_ltr::{Ball, RigidPose, TwoBody};
+
+let a = [Ball::new(0.0, 0.0, 0.0, 3.0), Ball::new(3.0, 0.0, 0.0, 3.0)];
+let b = [Ball::new(0.0, 0.0, 0.0, 3.0)]; // in B's own frame
+let body = TwoBody::new(&a, &b, &[true, false], &[true], 1.4)?;
+
+// Unit quaternion [w, x, y, z], then translation: B lands at q·p + t.
+let poses = [RigidPose::new([1.0, 0.0, 0.0, 0.0], [0.0, 6.0, 0.0])?];
+let areas: Vec<f64> = body.areas(&poses);
+```
+
+With the `wgpu` feature, `GpuTwoBody` computes the same areas on the caller's `wgpu::Device`,
+in f32 and within about 0.1 % of the CPU. It runs natively or in a browser (WebGPU), where
+`areas` is awaited and never blocks. A pose the kernel can't hold is recomputed on the CPU.
+
+```rust
+let gpu = voronota_ltr::GpuTwoBody::new(&device, &queue, body)?;
+let areas = pollster::block_on(gpu.areas(&poses))?; // native; `.await` in a browser
+```
+
+For a coarse-grained protein dimer at 10⁴ poses, the GPU is about 11× faster than all ten
+cores of an Apple M4 (`cargo bench --features wgpu --bench two_body`).
 
 ### With periodic boundary conditions
 
