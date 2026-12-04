@@ -45,6 +45,8 @@
 
 pub(crate) mod contact;
 pub(crate) mod geometry;
+#[cfg(feature = "wgpu")]
+mod gpu;
 pub(crate) mod graphics;
 /// Input file parsing (PDB, mmCIF, XYZR formats).
 pub mod input;
@@ -55,14 +57,18 @@ mod spheres_container;
 pub(crate) mod spheres_searcher;
 mod subdivided_icosahedron;
 mod tessellation;
+mod two_body;
 pub(crate) mod types;
 mod updateable;
 
+#[cfg(feature = "wgpu")]
+pub use gpu::GpuTwoBody;
 pub use graphics::GraphicsWriter;
 pub use input::{FileComputeError, compute_tessellation_from_file};
 pub use solvent_spheres::{SolventSphere, SolventSpheresError, compute_solvent_spheres};
 pub use subdivided_icosahedron::SubdivisionDepth;
 pub use tessellation::{compute_contacts_only, compute_tessellation};
+pub use two_body::{Body, RigidPose, TwoBody, TwoBodyError};
 pub use types::{
     Ball, Cell, CellEdge, CellMeasure, CellVertex, Contact, PeriodicBox, Results,
     TessellationResult,

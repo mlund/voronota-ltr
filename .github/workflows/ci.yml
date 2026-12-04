@@ -45,6 +45,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy -- -D warnings
+      - name: Clippy with wgpu
+        run: cargo clippy --all-targets --features wgpu -- -D warnings
+
+  wgpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true # a failing GPU job would otherwise never refresh its cache
+      - name: Check for WebGPU
+        run: cargo check --lib --target wasm32-unknown-unknown --no-default-features --features wgpu
+      - name: Install lavapipe
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      - name: GPU tests
+        # lavapipe is a software rasterizer that crashes under parallel tests.
+        env:
+          REQUIRE_GPU: "1"
+        run: cargo test --release --features wgpu --lib --test gpu_two_body -- --test-threads=1
 
   fmt:
     runs-on: ubuntu-latest

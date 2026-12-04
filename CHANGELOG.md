@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+- `TwoBody` and `RigidPose`: the summed contact area between selected balls of two rigid bodies,
+  over many poses of the second. Balls far from the other body are culled, which leaves every area
+  unchanged.
+- `GpuTwoBody`, behind the new `wgpu` feature: the same areas on a GPU, natively or in a browser
+  (WebGPU), in f32. A pose the kernel can't hold is recomputed on the CPU. For a
+  coarse-grained protein dimer at 10⁴ poses it is about 11× faster than all ten cores of an Apple M4.
+
 ## 0.7.1
 
 ### Fixed
