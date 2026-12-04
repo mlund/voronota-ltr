@@ -115,6 +115,53 @@ fn near_coincident_balls_fall_back_to_cpu() {
     assert_eq!(pollster::block_on(gpu.areas(&pose)).unwrap(), cpu);
 }
 
+/// V1: c's radical plane with a lies at the a–b disc's distance from a (1 Å),
+/// tilted by δ, so it halves the disc (3π → ≈3π/2). For small δ the planes'
+/// f32 cosine rounds to 1, which reads as parallel and keeps the whole disc.
+#[test]
+fn nearly_parallel_plane_still_halves_the_disc() {
+    let a = [Ball::new(0.0, 0.0, 0.0, 2.0)];
+    for delta in [1e-3, 1e-4, 1e-6] {
+        let (c, s) = (f64::cos(delta), f64::sin(delta));
+        // (r_a² + d² − r_c²)/2d = (4 + 9 − 7)/6 = 1 Å, as for b.
+        let b = [
+            Ball::new(2.0, 0.0, 0.0, 2.0),
+            Ball::new(3.0 * c, 3.0 * s, 0.0, 7f64.sqrt()),
+        ];
+        let body = TwoBody::new(&a, &b, &[true], &[true, false], 0.0).unwrap();
+        let Some(gpu) = gpu(&body) else { return };
+        let pose = [RigidPose::new([1.0, 0.0, 0.0, 0.0], [0.0; 3]).unwrap()];
+        let cpu = body.areas(&pose);
+        let g = pollster::block_on(gpu.areas(&pose)).unwrap();
+        assert!(
+            (cpu[0] - 1.5 * std::f64::consts::PI).abs() < 0.01,
+            "δ {delta}: {cpu:?}"
+        );
+        assert_close(&g, &cpu);
+    }
+}
+
+/// V1: a huge unselected ball sets the kernel's length scale, so two small
+/// balls overlap by less than its tolerance. Their disc, π(1 − 0.75²), must
+/// not vanish.
+#[test]
+fn small_balls_beside_a_huge_one_keep_their_contact() {
+    let a = [Ball::new(0.0, 0.0, 0.0, 1.0)];
+    let b = [
+        Ball::new(1.5, 0.0, 0.0, 1.0),
+        Ball::new(3000.0, 0.0, 0.0, 1000.0),
+    ];
+    let body = TwoBody::new(&a, &b, &[true], &[true, false], 0.0).unwrap();
+    let Some(gpu) = gpu(&body) else { return };
+    let pose = [RigidPose::new([1.0, 0.0, 0.0, 0.0], [0.0; 3]).unwrap()];
+    let cpu = body.areas(&pose);
+    assert!(
+        (cpu[0] - std::f64::consts::PI * 0.4375).abs() < 1e-9,
+        "{cpu:?}"
+    );
+    assert_close(&pollster::block_on(gpu.areas(&pose)).unwrap(), &cpu);
+}
+
 /// V3: beyond reach the area is exactly zero; results follow pose order.
 #[test]
 fn far_poses_are_zero_and_order_is_kept() {

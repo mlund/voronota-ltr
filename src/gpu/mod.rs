@@ -21,14 +21,10 @@ const MAX_CONTOUR: u32 = 32;
 const MAX_NEIGHBOURS: u32 = 48;
 const WORKGROUP_SIZE: u32 = 64;
 /// Storage buffers the kernel binds.
-const STORAGE_BUFFERS: u32 = 4;
+const STORAGE_BUFFERS: u32 = 5;
 /// Poses per dispatch at most: short enough for any driver watchdog. The
 /// device's binding limit may lower it.
 const MAX_BATCH: usize = 1 << 16;
-/// The largest inflated radius, in kernel length units. The kernel's
-/// tolerances are absolute, so lengths are rescaled to make them relative:
-/// Å input with CG beads is left almost as is, nm input is scaled up.
-const KERNEL_RADIUS: f64 = 4.0;
 /// Workgroups per dispatch dimension, WebGPU's guaranteed minimum.
 const MAX_GROUPS_X: u32 = 65_535;
 
@@ -70,8 +66,6 @@ pub struct GpuTwoBody {
     a_ids: wgpu::Buffer,
     /// The CPU fallback, and the source of the frames poses are mapped into.
     body: TwoBody,
-    /// Input length per kernel length unit.
-    scale: f64,
     /// Poses per dispatch, within the device's binding limit.
     batch: usize,
 }
@@ -114,21 +108,14 @@ impl GpuTwoBody {
             ));
         }
 
-        let max_radius = body
-            .a
-            .iter()
-            .chain(&body.b)
-            .map(|b| b.r)
-            .fold(0.0, f64::max);
-        let scale = (max_radius + body.probe) / KERNEL_RADIUS;
         // Radius negated for an unselected B ball: radii are positive, so
         // the sign is free to carry the mask.
         let inflate = |b: &crate::Ball, c: &Vector3<f64>, selected: bool| {
-            let r = ((b.r + body.probe) / scale) as f32;
+            let r = (b.r + body.probe) as f32;
             [
-                ((b.x - c.x) / scale) as f32,
-                ((b.y - c.y) / scale) as f32,
-                ((b.z - c.z) / scale) as f32,
+                (b.x - c.x) as f32,
+                (b.y - c.y) as f32,
+                (b.z - c.z) as f32,
                 if selected { r } else { -r },
             ]
         };
@@ -166,8 +153,8 @@ impl GpuTwoBody {
 
         let params = Params {
             n_sel_a,
-            near_b: ((body.bounds_a.radius + body.reach) / scale) as f32,
-            near_a: ((body.bounds_b.radius + body.reach) / scale) as f32,
+            near_b: (body.bounds_a.radius + body.reach) as f32,
+            near_a: (body.bounds_b.radius + body.reach) as f32,
             _pad: 0,
         };
 
@@ -194,7 +181,6 @@ impl GpuTwoBody {
             b_balls: init("two-body B", bytemuck::cast_slice(&b_balls), storage),
             a_ids: init("two-body A ids", bytemuck::cast_slice(&a_ids), storage),
             body,
-            scale,
             batch,
         })
     }
@@ -207,10 +193,8 @@ impl GpuTwoBody {
     /// If the device is lost or a readback fails.
     pub async fn areas(&self, poses: &[RigidPose]) -> Result<Vec<f64>, TwoBodyError> {
         let mut areas = Vec::with_capacity(poses.len());
-        let area_unit = self.scale * self.scale;
         for chunk in poses.chunks(self.batch) {
-            let raw = self.run(chunk).await?;
-            areas.extend(raw.into_iter().map(|a| f64::from(a) * area_unit));
+            areas.extend(self.run(chunk).await?.into_iter().map(f64::from));
         }
         // A flagged pose comes back negative.
         let flagged: Vec<usize> = (0..areas.len()).filter(|&i| areas[i] < 0.0).collect();
@@ -312,8 +296,7 @@ impl GpuTwoBody {
     fn to_gpu(&self, pose: &RigidPose) -> GpuPose {
         let [w, x, y, z] = pose.rotation();
         // x_A = q·(p' + c_B) + t, and the kernel's A frame is shifted by −c_A.
-        let t = (pose.place_vector(&self.body.bounds_b.center) - self.body.bounds_a.center)
-            / self.scale;
+        let t = pose.place_vector(&self.body.bounds_b.center) - self.body.bounds_a.center;
         GpuPose {
             q: [x as f32, y as f32, z as f32, w as f32],
             t: [t.x as f32, t.y as f32, t.z as f32, 0.0],
@@ -537,5 +520,27 @@ mod tests {
             result.is_ok(),
             "areas panicked instead of returning an error"
         );
+    }
+
+    // WebGL-class (downlevel) devices offer four storage buffers; the kernel
+    // binds five, so `new` must refuse rather than panic in layout creation.
+    #[test]
+    fn downlevel_device_is_an_error_not_a_panic() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+        let one = [Ball::new(0.0, 0.0, 0.0, 1.0)];
+        let body = TwoBody::new(&one, &one, &[true], &[true], 1.4).unwrap();
+        assert!(matches!(
+            GpuTwoBody::new(&device, &queue, body),
+            Err(TwoBodyError::Gpu(_))
+        ));
     }
 }

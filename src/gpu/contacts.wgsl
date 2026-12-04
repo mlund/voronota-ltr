@@ -11,6 +11,8 @@
 // f32 stand-in for the CPU's 1e-10; validated against it by the
 // differential tests, not derived.
 const EPS: f32 = 1e-4;
+// sin θ below which a plane near the circle's centre is deferred to the CPU.
+const SIN_DEFER: f32 = 1e-3;
 const PI: f32 = 3.14159265358979;
 const TAU: f32 = 6.28318530717959;
 // 1.19 ≈ 1/cos(30°): the starting hexagon contains the circle.
@@ -503,13 +505,17 @@ fn clip_by(
     }
     let acp = radical_center(ra, cc, rc);
     let acn = normalize(cc);
-    let cos_val = dot(normalize(icc), normalize(acp));
-    if abs(cos_val) >= 1.0 {
-        return halfspace(acp, acn, icc) <= 0;
-    }
+    // The plane cuts the circle iff l < r·sin θ, θ the planes' angle (the
+    // CPU's xl < r without dividing by sin θ). The sine comes from the cross
+    // product, as √(1 − cos²) is lost to rounding near parallel. Only a nearly
+    // parallel plane near the circle's centre is beyond f32: defer it.
+    let sin_val = length(cross(normalize(icc), normalize(acp)));
     let l = abs(dot(acn, icc - acp));
-    let xl = l / sqrt(1.0 - cos_val * cos_val);
-    if xl >= icr {
+    if sin_val < SIN_DEFER && l < 2.0 * icr * SIN_DEFER {
+        defer = true;
+        return false;
+    }
+    if l >= icr * sin_val {
         return halfspace(acp, acn, icc) < 0;
     }
     if !*initialized {
@@ -522,12 +528,19 @@ fn clip_by(
     return cn > 0u && !defer;
 }
 
+// In units of a's radius, so every EPS is relative to the pair: a small pair
+// beside a huge ball, or nm input, is resolved as finely as any other.
 fn pair_area(ai: u32, bj: u32, n_iface: u32) -> f32 {
     defer = false;
     let a = a_balls[ai];
-    let ra = a.w;
-    let bc = iface[bj].xyz - a.xyz;
-    let rb = abs(iface[bj].w);
+    let unit = a.w;
+    return unit * unit * unit_pair_area(ai, a.xyz, 1.0 / unit, bj, n_iface);
+}
+
+fn unit_pair_area(ai: u32, ac: vec3<f32>, inv: f32, bj: u32, n_iface: u32) -> f32 {
+    let ra = 1.0;
+    let bc = (iface[bj].xyz - ac) * inv;
+    let rb = abs(iface[bj].w) * inv;
     let origin = vec3<f32>(0.0);
     if !intersects(origin, ra, bc, rb) || contains(origin, ra, bc, rb) || contains(bc, rb, origin, ra) {
         return 0.0;
@@ -557,9 +570,9 @@ fn pair_area(ai: u32, bj: u32, n_iface: u32) -> f32 {
             continue;
         }
         let c = iface[j];
-        let cc = c.xyz - a.xyz;
+        let cc = (c.xyz - ac) * inv;
         // As the CPU neighbour search: c must meet a and not lie inside it.
-        let rc = abs(c.w);
+        let rc = abs(c.w) * inv;
         if !intersects(origin, ra, cc, rc) || contains(origin, ra, cc, rc) {
             continue;
         }
@@ -589,7 +602,7 @@ fn pair_area(ai: u32, bj: u32, n_iface: u32) -> f32 {
         var key_a = 0.0;
         if ka < stop {
             let c = a_balls[a_ids[ka]];
-            key_a = order_key(ra, c.xyz - a.xyz, c.w);
+            key_a = order_key(ra, (c.xyz - ac) * inv, c.w * inv);
             take_a = take_a || key_a <= nb_key[kb];
         }
         var cc: vec3<f32>;
@@ -598,14 +611,14 @@ fn pair_area(ai: u32, bj: u32, n_iface: u32) -> f32 {
         if take_a {
             c_id = a_ids[ka];
             let c = a_balls[c_id];
-            cc = c.xyz - a.xyz;
-            rc = c.w;
+            cc = (c.xyz - ac) * inv;
+            rc = c.w * inv;
             ka += 1u;
         } else {
             let j = nb_id[kb];
             c_id = arrayLength(&a_balls) + j;
-            cc = iface[j].xyz - a.xyz;
-            rc = abs(iface[j].w);
+            cc = (iface[j].xyz - ac) * inv;
+            rc = abs(iface[j].w) * inv;
             kb += 1u;
         }
         if !clip_by(ra, bc, rb, icc, icr, axis, ai, cc, rc, c_id, &initialized) {
