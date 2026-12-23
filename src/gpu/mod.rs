@@ -74,7 +74,8 @@ impl GpuTwoBody {
     /// Uploads `body` once; later calls send only poses.
     ///
     /// # Errors
-    /// If the device's limits are below what the kernel needs.
+    /// If `body` is weighted (see [`TwoBody::is_weighted`]), or the device's
+    /// limits are below what the kernel needs.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -92,6 +93,9 @@ impl GpuTwoBody {
         max_interface: u32,
         max_contour: u32,
     ) -> Result<Self, TwoBodyError> {
+        if body.is_weighted() {
+            return Err(TwoBodyError::WeightedUnsupported);
+        }
         // No more B balls than B has can be near A.
         let interface_size = count(body.b.len())
             .next_multiple_of(WORKGROUP_SIZE)

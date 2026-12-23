@@ -47,11 +47,30 @@ pub enum TwoBodyError {
         /// Body with nothing selected.
         body: Body,
     },
+    /// A body's weights are not one per ball.
+    WeightLength {
+        /// Body the weights belong to.
+        body: Body,
+        /// Number of balls.
+        balls: usize,
+        /// Number of weights.
+        weights: usize,
+    },
+    /// A weight is negative or not finite.
+    InvalidWeight {
+        /// Body the weight belongs to.
+        body: Body,
+        /// Index of the ball within its body.
+        index: usize,
+    },
     /// The rotation is not a unit quaternion, or the translation is not finite.
     InvalidPose,
     /// The GPU device failed or was lost.
     #[cfg(feature = "wgpu")]
     Gpu(String),
+    /// The GPU kernel sums unweighted areas; weighted bodies need the CPU.
+    #[cfg(feature = "wgpu")]
+    WeightedUnsupported,
 }
 
 impl fmt::Display for TwoBodyError {
@@ -67,11 +86,23 @@ impl fmt::Display for TwoBodyError {
                 "body {body:?} has {balls} balls but its selection mask has {mask} entries"
             ),
             Self::NothingSelected { body } => write!(f, "no ball of body {body:?} is selected"),
+            Self::WeightLength {
+                body,
+                balls,
+                weights,
+            } => write!(f, "body {body:?} has {balls} balls but {weights} weights"),
+            Self::InvalidWeight { body, index } => {
+                write!(f, "weight {index} of body {body:?} must be finite and >= 0")
+            }
             Self::InvalidPose => {
                 write!(f, "a pose needs a unit quaternion and a finite translation")
             }
             #[cfg(feature = "wgpu")]
             Self::Gpu(msg) => write!(f, "GPU: {msg}"),
+            #[cfg(feature = "wgpu")]
+            Self::WeightedUnsupported => {
+                write!(f, "the GPU kernel cannot weight contact areas")
+            }
         }
     }
 }
@@ -135,6 +166,9 @@ pub struct TwoBody {
     pub(crate) b: Vec<Ball>,
     pub(crate) selected_a: Vec<bool>,
     pub(crate) selected_b: Vec<bool>,
+    /// Per-ball weights; 1.0 unless [`TwoBody::with_weights`] set them.
+    weights_a: Vec<f64>,
+    weights_b: Vec<f64>,
     pub(crate) probe: f64,
     /// Bounding spheres of the ball centres, each in its body's own frame.
     pub(crate) bounds_a: Bound,
@@ -205,11 +239,54 @@ impl TwoBody {
             b: b.to_vec(),
             selected_a: selected_a.to_vec(),
             selected_b: selected_b.to_vec(),
+            weights_a: vec![1.0; a.len()],
+            weights_b: vec![1.0; b.len()],
             probe,
             bounds_a: Bound::of(a),
             bounds_b: Bound::of(b),
             reach: 2.0 * (max_radius + probe),
         })
+    }
+
+    /// Per-ball weights: a face between selected balls i of A and j of B
+    /// counts as (w_i + w_j)/2 times its area. Unit weights reproduce the
+    /// unweighted sum exactly. Weights so large that a weighted area exceeds
+    /// `f64::MAX` give an infinite area.
+    ///
+    /// # Errors
+    /// If a body's weights are not one per ball, or a weight is negative or
+    /// not finite.
+    pub fn with_weights(
+        mut self,
+        weights_a: &[f64],
+        weights_b: &[f64],
+    ) -> Result<Self, TwoBodyError> {
+        for (body, balls, weights) in [(Body::A, &self.a, weights_a), (Body::B, &self.b, weights_b)]
+        {
+            if weights.len() != balls.len() {
+                return Err(TwoBodyError::WeightLength {
+                    body,
+                    balls: balls.len(),
+                    weights: weights.len(),
+                });
+            }
+            if let Some(index) = weights.iter().position(|w| !(w.is_finite() && *w >= 0.0)) {
+                return Err(TwoBodyError::InvalidWeight { body, index });
+            }
+        }
+        self.weights_a = weights_a.to_vec();
+        self.weights_b = weights_b.to_vec();
+        Ok(self)
+    }
+
+    /// Whether a selected ball has a weight other than 1, which the GPU
+    /// kernel cannot sum.
+    #[must_use]
+    pub fn is_weighted(&self) -> bool {
+        self.picks(Body::A)
+            .chain(self.picks(Body::B))
+            .flatten()
+            .any(|w| w != 1.0)
     }
 
     /// Summed contact area (Å² for Å input) between selected balls of A and B,
@@ -233,28 +310,42 @@ impl TwoBody {
         let near_b = self.bounds_a.radius + self.reach;
         let mut balls = Vec::new();
         let mut groups = Vec::new();
-        let mut selected = Vec::new();
-        for (ball, &sel) in self.a.iter().zip(&self.selected_a) {
+        // Weight of each kept ball; `None` if unselected.
+        let mut weight = Vec::new();
+        let a = self.a.iter().zip(self.picks(Body::A));
+        for (ball, w) in a {
             if (Vector3::new(ball.x, ball.y, ball.z) - center_b).norm() <= near_a {
                 balls.push(*ball);
                 groups.push(0);
-                selected.push(sel);
+                weight.push(w);
             }
         }
-        for (ball, &sel) in self.b.iter().zip(&self.selected_b) {
+        for (ball, w) in self.b.iter().zip(self.picks(Body::B)) {
             let p = pose.place_vector(&Vector3::new(ball.x, ball.y, ball.z));
             if (p - self.bounds_a.center).norm() <= near_b {
                 balls.push(Ball::new(p.x, p.y, p.z, ball.r));
                 groups.push(1);
-                selected.push(sel);
+                weight.push(w);
             }
         }
         // A fold from +0.0, since an empty f64 `sum` is −0.0.
         let area = compute_contacts_only(&balls, self.probe, None, Some(&groups))
             .iter()
-            .filter(|c| selected[c.id_a] && selected[c.id_b])
-            .fold(0.0, |sum, c| sum + c.area);
-        debug_assert!(area.is_finite() && area >= 0.0, "contact area {area}");
+            // `midpoint` neither overflows for huge weights nor rounds
+            // subnormal ones away.
+            .filter_map(|c| Some(weight[c.id_a]?.midpoint(weight[c.id_b]?) * c.area))
+            .fold(0.0, |sum, a| sum + a);
+        // Infinite only if a weighted area exceeds `f64::MAX`.
+        debug_assert!(area >= 0.0, "contact area {area}");
         area
+    }
+
+    /// Each ball's weight if selected, else `None`.
+    fn picks(&self, body: Body) -> impl Iterator<Item = Option<f64>> + '_ {
+        let (sel, w) = match body {
+            Body::A => (&self.selected_a, &self.weights_a),
+            Body::B => (&self.selected_b, &self.weights_b),
+        };
+        sel.iter().zip(w).map(|(&s, &w)| s.then_some(w))
     }
 }
