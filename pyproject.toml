@@ -20,6 +20,7 @@ test = ["numpy"]
 
 [tool.maturin]
 features = ["python"]
+exclude = ["dist/**"]
 
 [[tool.maturin.bin]]
 name = "voronota-ltr"

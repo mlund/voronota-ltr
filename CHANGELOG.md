@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1
+
+### Fixed
+
+- The source distribution no longer packs its own build output, which newer maturin
+  releases did until the disk filled.
+
 ## 0.9.0
 
 ### Added
