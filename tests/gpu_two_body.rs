@@ -3,7 +3,7 @@
 #![cfg(feature = "wgpu")]
 
 use proptest::prelude::*;
-use voronota_ltr::{Ball, GpuTwoBody, RigidPose, TwoBody};
+use voronota_ltr::{Ball, GpuTwoBody, RigidPose, TwoBody, TwoBodyError};
 
 mod fixture;
 use fixture::{device, protein};
@@ -281,5 +281,48 @@ fn close_contour_points_are_not_merged() {
     assert_close(
         &pollster::block_on(gpu.areas(&pose)).unwrap(),
         &body.areas(&pose),
+    );
+}
+
+// Invariant: a body with non-unit weights never runs on the GPU.
+#[test]
+fn gpu_refuses_a_weighted_body() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (balls, selected) = protein();
+    let w: Vec<f64> = (0..balls.len()).map(|i| (i % 3) as f64 * 0.5).collect();
+    let body = TwoBody::new(&balls, &balls, &selected, &selected, 1.4)
+        .unwrap()
+        .with_weights(&w, &w)
+        .unwrap();
+    assert!(matches!(
+        GpuTwoBody::new(device, queue, body),
+        Err(TwoBodyError::WeightedUnsupported)
+    ));
+}
+
+/// Weights on unselected balls change nothing, so the GPU still takes them.
+#[test]
+fn gpu_accepts_unselected_weights() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (balls, selected) = protein();
+    let heavy: Vec<f64> = selected
+        .iter()
+        .map(|&s| if s { 1.0 } else { 9.0 })
+        .collect();
+    let body = TwoBody::new(&balls, &balls, &selected, &selected, 1.4)
+        .unwrap()
+        .with_weights(&heavy, &heavy)
+        .unwrap();
+    let poses = [fixture::pose([1.0, 0.0, 0.5], 0.7, [1.0, 0.0, 0.4], 24.0)];
+    let cpu = body.areas(&poses);
+    let gpu = GpuTwoBody::new(device, queue, body).unwrap();
+    let got = pollster::block_on(gpu.areas(&poses)).unwrap();
+    assert!(
+        (got[0] - cpu[0]).abs() <= 1e-3 * cpu[0].max(1.0),
+        "{got:?} vs {cpu:?}"
     );
 }
