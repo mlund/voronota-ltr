@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- `TwoBody::with_weights`: per-ball weights, so a face between selected balls i and j counts as
+  (w_i + w_j)/2 times its area. Unit weights give the unweighted areas exactly.
+- `TwoBody::is_weighted`, and `GpuTwoBody::new` refuses a weighted body
+  (`TwoBodyError::WeightedUnsupported`): the kernel sums unweighted areas.
+
 ## 0.8.0
 
 ### Added
