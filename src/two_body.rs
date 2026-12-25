@@ -68,8 +68,9 @@ pub enum TwoBodyError {
     /// The GPU device failed or was lost.
     #[cfg(feature = "wgpu")]
     Gpu(String),
-    /// The GPU kernel sums unweighted areas; weighted bodies need the CPU.
+    /// The GPU kernel once refused weighted bodies.
     #[cfg(feature = "wgpu")]
+    #[deprecated(since = "0.10.0", note = "never returned: the GPU sums weighted areas")]
     WeightedUnsupported,
 }
 
@@ -100,6 +101,7 @@ impl fmt::Display for TwoBodyError {
             #[cfg(feature = "wgpu")]
             Self::Gpu(msg) => write!(f, "GPU: {msg}"),
             #[cfg(feature = "wgpu")]
+            #[expect(deprecated, reason = "callers can still construct it")]
             Self::WeightedUnsupported => {
                 write!(f, "the GPU kernel cannot weight contact areas")
             }
@@ -279,8 +281,8 @@ impl TwoBody {
         Ok(self)
     }
 
-    /// Whether a selected ball has a weight other than 1, which the GPU
-    /// kernel cannot sum.
+    /// Whether a selected ball has a weight other than 1, so areas are
+    /// weighted sums.
     #[must_use]
     pub fn is_weighted(&self) -> bool {
         self.picks(Body::A)
@@ -341,7 +343,7 @@ impl TwoBody {
     }
 
     /// Each ball's weight if selected, else `None`.
-    fn picks(&self, body: Body) -> impl Iterator<Item = Option<f64>> + '_ {
+    pub(crate) fn picks(&self, body: Body) -> impl Iterator<Item = Option<f64>> + '_ {
         let (sel, w) = match body {
             Body::A => (&self.selected_a, &self.weights_a),
             Body::B => (&self.selected_b, &self.weights_b),

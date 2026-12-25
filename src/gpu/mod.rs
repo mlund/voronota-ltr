@@ -9,7 +9,7 @@ use nalgebra::Vector3;
 use wgpu::util::DeviceExt;
 
 use crate::spheres_searcher::SpheresSearcher;
-use crate::two_body::{RigidPose, TwoBody, TwoBodyError};
+use crate::two_body::{Body, RigidPose, TwoBody, TwoBodyError};
 use crate::types::Sphere;
 
 /// Kernel array sizes, prepended to `contacts.wgsl` by [`pipeline`]. The
@@ -20,7 +20,7 @@ const MAX_INTERFACE: u32 = 768;
 const MAX_CONTOUR: u32 = 32;
 const MAX_NEIGHBOURS: u32 = 48;
 const WORKGROUP_SIZE: u32 = 64;
-/// Storage buffers the kernel binds.
+/// Storage buffers the kernel binds; a weighted body adds one.
 const STORAGE_BUFFERS: u32 = 5;
 /// Poses per dispatch at most: short enough for any driver watchdog. The
 /// device's binding limit may lower it.
@@ -52,7 +52,8 @@ struct GpuPose {
 
 /// [`TwoBody`] whose areas are computed on a GPU.
 ///
-/// Results agree with [`TwoBody::areas`] to f32 rounding. A pose the kernel
+/// Results agree with [`TwoBody::areas`] to f32 rounding, which for a weighted
+/// body is relative to its largest selected weight. A pose the kernel
 /// can't hold (too many B balls near A, or too complex a contact face) is
 /// recomputed on the CPU, so no area is ever truncated.
 pub struct GpuTwoBody {
@@ -64,6 +65,10 @@ pub struct GpuTwoBody {
     a_balls: wgpu::Buffer,
     b_balls: wgpu::Buffer,
     a_ids: wgpu::Buffer,
+    /// Bound only for a weighted body, whose kernel differs.
+    weights: Option<wgpu::Buffer>,
+    /// The weight that the kernel's areas are relative to.
+    scale: f64,
     /// The CPU fallback, and the source of the frames poses are mapped into.
     body: TwoBody,
     /// Poses per dispatch, within the device's binding limit.
@@ -74,8 +79,8 @@ impl GpuTwoBody {
     /// Uploads `body` once; later calls send only poses.
     ///
     /// # Errors
-    /// If `body` is weighted (see [`TwoBody::is_weighted`]), or the device's
-    /// limits are below what the kernel needs.
+    /// If the device's limits are below what the kernel needs. A weighted body
+    /// (see [`TwoBody::is_weighted`]) needs slightly more.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -93,18 +98,22 @@ impl GpuTwoBody {
         max_interface: u32,
         max_contour: u32,
     ) -> Result<Self, TwoBodyError> {
-        if body.is_weighted() {
-            return Err(TwoBodyError::WeightedUnsupported);
-        }
+        let (weights, scale) = relative_weights(&body).unzip();
+        let weighted = weights.is_some();
         // No more B balls than B has can be near A.
         let interface_size = count(body.b.len())
             .next_multiple_of(WORKGROUP_SIZE)
             .min(max_interface);
-        // iface, scan, sums, flag: see the shader's workgroup variables.
-        let workgroup_storage = interface_size * 16 + 2 * WORKGROUP_SIZE * 4 + 4;
+        // iface (and iface_weight), scan, sums, flag: see the shaders'
+        // workgroup variables. WebGPU counts each in multiples of 16 bytes.
+        let slot_bytes = if weighted { 20 } else { 16 };
+        let workgroup_storage = interface_size * slot_bytes + 2 * WORKGROUP_SIZE * 4 + 16;
+        let storage_buffers = STORAGE_BUFFERS + u32::from(weighted);
         let limits = device.limits();
         if limits.max_compute_workgroup_storage_size < workgroup_storage
-            || limits.max_storage_buffers_per_shader_stage < STORAGE_BUFFERS
+            || limits.max_storage_buffers_per_shader_stage < storage_buffers
+            // The params uniform is bound too.
+            || limits.max_bindings_per_bind_group < storage_buffers + 1
             || limits.max_compute_invocations_per_workgroup < WORKGROUP_SIZE
         {
             return Err(TwoBodyError::Gpu(
@@ -142,10 +151,15 @@ impl GpuTwoBody {
         let max_bytes = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        let largest = [16 * a_balls.len(), 16 * b_balls.len(), 4 * a_ids.len()]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
+        let largest = [
+            16 * a_balls.len(),
+            16 * b_balls.len(),
+            4 * a_ids.len(),
+            4 * weights.as_ref().map_or(0, Vec::len),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
         let pairs = u64::from(n_sel_a) * u64::from(interface_size);
         let batch = MAX_BATCH.min(usize::try_from(max_bytes / 32).unwrap_or(usize::MAX));
         if largest as u64 > max_bytes || pairs > u64::from(u32::MAX) || batch == 0 {
@@ -170,7 +184,7 @@ impl GpuTwoBody {
             })
         };
         let storage = wgpu::BufferUsages::STORAGE;
-        let (pipeline, layout) = pipeline(device, interface_size, max_contour);
+        let (pipeline, layout) = pipeline(device, interface_size, max_contour, weighted);
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -184,6 +198,8 @@ impl GpuTwoBody {
             a_balls: init("two-body A", bytemuck::cast_slice(&a_balls), storage),
             b_balls: init("two-body B", bytemuck::cast_slice(&b_balls), storage),
             a_ids: init("two-body A ids", bytemuck::cast_slice(&a_ids), storage),
+            weights: weights.map(|w| init("two-body weights", bytemuck::cast_slice(&w), storage)),
+            scale: scale.unwrap_or(1.0),
             body,
             batch,
         })
@@ -198,15 +214,17 @@ impl GpuTwoBody {
     pub async fn areas(&self, poses: &[RigidPose]) -> Result<Vec<f64>, TwoBodyError> {
         let mut areas = Vec::with_capacity(poses.len());
         for chunk in poses.chunks(self.batch) {
-            areas.extend(self.run(chunk).await?.into_iter().map(f64::from));
+            let raw = self.run(chunk).await?;
+            areas.extend(raw.into_iter().map(|a| f64::from(a) * self.scale));
         }
-        // A flagged pose comes back negative.
+        // A flagged pose comes back negative, also when scaled.
         let flagged: Vec<usize> = (0..areas.len()).filter(|&i| areas[i] < 0.0).collect();
         let redo: Vec<RigidPose> = flagged.iter().map(|&i| poses[i]).collect();
         for (i, area) in flagged.into_iter().zip(self.body.areas(&redo)) {
             areas[i] = area;
         }
-        debug_assert!(areas.iter().all(|a| a.is_finite() && *a >= 0.0));
+        // Infinite only if a weighted area exceeds `f64::MAX`, as on the CPU.
+        debug_assert!(areas.iter().all(|a| *a >= 0.0));
         Ok(areas)
     }
 
@@ -243,7 +261,7 @@ impl GpuTwoBody {
             &out_area,
         ];
         let entries: Vec<_> = (0u32..)
-            .zip(buffers)
+            .zip(buffers.into_iter().chain(&self.weights))
             .map(|(binding, b)| wgpu::BindGroupEntry {
                 binding,
                 resource: b.as_entire_binding(),
@@ -349,17 +367,40 @@ fn a_index(body: &TwoBody) -> (Vec<u32>, u32) {
     (ids, n_sel)
 }
 
+/// `[A weights][B weights]` relative to the largest, and that largest weight;
+/// None if unweighted. Relative, since a valid f64 weight may overflow f32.
+fn relative_weights(body: &TwoBody) -> Option<(Vec<f32>, f64)> {
+    if !body.is_weighted() {
+        return None;
+    }
+    // Unselected balls enter no sum, so they must not set the scale either.
+    let picks = || {
+        body.picks(Body::A)
+            .chain(body.picks(Body::B))
+            .map(|w| w.unwrap_or(0.0))
+    };
+    let largest = picks().fold(0.0, f64::max);
+    let scale = if largest > 0.0 { largest } else { 1.0 };
+    Some((picks().map(|w| (w / scale) as f32).collect(), scale))
+}
+
 /// The kernel with its array sizes; the shader declares none of its own.
 fn pipeline(
     device: &wgpu::Device,
     interface_size: u32,
     contour_size: u32,
+    weighted: bool,
 ) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let weight_hooks = if weighted {
+        include_str!("weighted.wgsl")
+    } else {
+        include_str!("unweighted.wgsl")
+    };
     let source = format!(
         "const WG: u32 = {WORKGROUP_SIZE}u;\n\
          const MAX_INTERFACE: u32 = {interface_size}u;\n\
          const MAX_CONTOUR: u32 = {contour_size}u;\n\
-         const MAX_NEIGHBOURS: u32 = {MAX_NEIGHBOURS}u;\n{}",
+         const MAX_NEIGHBOURS: u32 = {MAX_NEIGHBOURS}u;\n{}\n{weight_hooks}",
         include_str!("contacts.wgsl")
     );
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -377,6 +418,7 @@ fn pipeline(
     let mut entries = vec![entry(0, wgpu::BufferBindingType::Uniform)];
     entries.extend((1..=4).map(|b| entry(b, read)));
     entries.push(entry(5, write));
+    entries.extend(weighted.then(|| entry(6, read)));
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("two-body contacts"),
         entries: &entries,
@@ -407,18 +449,28 @@ mod tests {
     use crate::Ball;
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        device_with(wgpu::Limits::default())
+    }
+
+    /// None, with a notice, without a GPU, unless `REQUIRE_GPU` is set.
+    fn device_with(required_limits: wgpu::Limits) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok();
-        let Some(adapter) = adapter else {
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits,
+            ..Default::default()
+        };
+        let device = pollster::block_on(instance.request_adapter(&Default::default()))
+            .ok()
+            .and_then(|adapter| pollster::block_on(adapter.request_device(&descriptor)).ok());
+        if device.is_none() {
             assert!(
                 std::env::var_os("REQUIRE_GPU").is_none(),
-                "REQUIRE_GPU set, but no adapter"
+                "REQUIRE_GPU set, but no device"
             );
-            eprintln!("no GPU adapter: skipping GPU test");
-            return None;
-        };
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+            eprintln!("no GPU device: skipping GPU test");
+        }
+        device
     }
 
     /// Two 3×3×3 lattices of touching balls, face to face.
@@ -441,10 +493,20 @@ mod tests {
     // recomputed on the CPU, never truncated.
     #[test]
     fn overflowing_pose_falls_back_to_cpu() {
+        assert_overflow_falls_back(lattices());
+    }
+
+    // Invariant W5: it is recomputed with its weights, and the kernel's
+    // weight scale is not applied to it.
+    #[test]
+    fn weighted_overflow_falls_back_to_weighted_cpu() {
+        assert_overflow_falls_back(weighted_lattices());
+    }
+
+    fn assert_overflow_falls_back((body, poses): (TwoBody, Vec<RigidPose>)) {
         let Some((device, queue)) = device() else {
             return;
         };
-        let (body, poses) = lattices();
         let cpu = body.areas(&poses);
         assert!(cpu.iter().all(|&a| a > 0.0), "{cpu:?}");
 
@@ -468,20 +530,12 @@ mod tests {
     // refuse such a body with an error first.
     #[test]
     fn oversized_body_is_an_error_not_a_panic() {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let required_limits = wgpu::Limits {
+        let Some((device, queue)) = device_with(wgpu::Limits {
             max_storage_buffer_binding_size: 1024,
             ..wgpu::Limits::default()
+        }) else {
+            return;
         };
-        let descriptor = wgpu::DeviceDescriptor {
-            required_limits,
-            ..Default::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         // 100 balls are 1600 B of f32 vec4s.
         let balls: Vec<Ball> = (0..100)
             .map(|i| Ball::new(3.0 * f64::from(i), 0.0, 0.0, 1.0))
@@ -499,19 +553,12 @@ mod tests {
     // wgpu validation panic.
     #[test]
     fn oversized_pose_batch_is_an_error_not_a_panic() {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((device, queue)) = device_with(wgpu::Limits {
+            max_storage_buffer_binding_size: 1 << 20,
+            ..wgpu::Limits::default()
+        }) else {
             return;
         };
-        let descriptor = wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits {
-                max_storage_buffer_binding_size: 1 << 20,
-                ..wgpu::Limits::default()
-            },
-            ..Default::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let one = [Ball::new(0.0, 0.0, 0.0, 1.0)];
         let body = TwoBody::new(&one, &one, &[true], &[true], 1.4).unwrap();
         let gpu = GpuTwoBody::new(&device, &queue, body).unwrap();
@@ -530,21 +577,72 @@ mod tests {
     // binds five, so `new` must refuse rather than panic in layout creation.
     #[test]
     fn downlevel_device_is_an_error_not_a_panic() {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((device, queue)) = device_with(wgpu::Limits::downlevel_defaults()) else {
             return;
         };
-        let descriptor = wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            ..Default::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let one = [Ball::new(0.0, 0.0, 0.0, 1.0)];
         let body = TwoBody::new(&one, &one, &[true], &[true], 1.4).unwrap();
         assert!(matches!(
             GpuTwoBody::new(&device, &queue, body),
             Err(TwoBodyError::Gpu(_))
         ));
+    }
+
+    /// [`lattices`] with distinct weights for A and B.
+    fn weighted_lattices() -> (TwoBody, Vec<RigidPose>) {
+        let (body, poses) = lattices();
+        let wa: Vec<f64> = (0..27).map(|i| f64::from(i % 4)).collect();
+        let wb: Vec<f64> = (0..27).map(|i| 7.0 - f64::from(i % 5)).collect();
+        (body.with_weights(&wa, &wb).unwrap(), poses)
+    }
+
+    // Invariant W7: weights need one more storage buffer and more workgroup
+    // memory; a device with room for the plain kernel only must refuse them
+    // rather than panic.
+    #[test]
+    fn device_without_room_for_weights_is_an_error_not_a_panic() {
+        // 27 balls round up to 64 slots: 1552 B plain, 1808 B weighted.
+        let tight = [
+            wgpu::Limits {
+                max_storage_buffers_per_shader_stage: 5,
+                ..wgpu::Limits::default()
+            },
+            wgpu::Limits {
+                max_bindings_per_bind_group: 6,
+                ..wgpu::Limits::default()
+            },
+            wgpu::Limits {
+                max_compute_workgroup_storage_size: 1600,
+                ..wgpu::Limits::default()
+            },
+        ];
+        for limits in tight {
+            let Some((device, queue)) = device_with(limits) else {
+                return;
+            };
+            assert!(GpuTwoBody::new(&device, &queue, lattices().0).is_ok());
+            assert!(matches!(
+                GpuTwoBody::new(&device, &queue, weighted_lattices().0),
+                Err(TwoBodyError::Gpu(_))
+            ));
+        }
+    }
+
+    // The largest interface must still fit WebGPU's guaranteed 16 KiB.
+    #[test]
+    fn largest_weighted_interface_fits_default_limits() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let balls: Vec<Ball> = (0..MAX_INTERFACE + 1)
+            .map(|i| Ball::new(3.0 * f64::from(i), 0.0, 0.0, 1.0))
+            .collect();
+        let all = vec![true; balls.len()];
+        let weights = vec![0.5; balls.len()];
+        let body = TwoBody::new(&balls, &balls, &all, &all, 1.4)
+            .unwrap()
+            .with_weights(&weights, &weights)
+            .unwrap();
+        assert!(GpuTwoBody::new(&device, &queue, body).is_ok());
     }
 }

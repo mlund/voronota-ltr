@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `GpuTwoBody` sums weighted areas, so bodies with `TwoBody::with_weights` no longer need the CPU.
+  Unweighted bodies run the same kernel as before.
+
+### Deprecated
+
+- `TwoBodyError::WeightedUnsupported`, which is never returned any more.
+
 ## 0.9.1
 
 ### Fixed

@@ -2,12 +2,14 @@
 // Part of the voronota-ltr project, licensed under the MIT License.
 // SPDX-License-Identifier: MIT
 //
-// Summed selected A–B contact area per rigid pose of B; one workgroup per pose.
+// Summed selected A–B contact area, optionally weighted, per rigid pose of B;
+// one workgroup per pose.
 // A port of `clip_contact` (src/contact.rs) to f32. Coordinates are taken
 // relative to ball a of each pair, so magnitudes stay near a few reach lengths.
 //
 // The host prepends WG, MAX_INTERFACE, MAX_CONTOUR and MAX_NEIGHBOURS
-// (`src/gpu/mod.rs`, `pipeline`), sizing the arrays below.
+// (`src/gpu/mod.rs`, `pipeline`), sizing the arrays below, and appends
+// `keep_weight` and `weigh` from weighted.wgsl or unweighted.wgsl.
 // f32 stand-in for the CPU's 1e-10; validated against it by the
 // differential tests, not derived.
 const EPS: f32 = 1e-4;
@@ -685,6 +687,7 @@ fn main(
         let slot = count + scan[lid] - keep;
         if keep == 1u && slot < MAX_INTERFACE {
             iface[slot] = placed;
+            keep_weight(slot, i);
         }
         count += scan[WG - 1u];
         workgroupBarrier();
@@ -707,7 +710,7 @@ fn main(
             if length(a_balls[ai].xyz - pose.t.xyz) > params.near_a {
                 continue;
             }
-            local_sum += pair_area(ai, j, count);
+            local_sum += weigh(pair_area(ai, j, count), ai, j);
             if defer {
                 atomicOr(&wg_flag, FLAG_PAIR);
             }
