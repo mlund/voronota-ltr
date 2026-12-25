@@ -105,7 +105,7 @@ for c in &contacts {
 `TwoBody` sums the contact area between selected balls of two bodies, one value per pose of
 the second body. Every ball trims its neighbours' faces, but only faces between a selected ball
 of A and a selected ball of B count. Balls far from the other body are skipped; the areas are
-unchanged.
+unchanged. With per-ball weights (`with_weights`), a face counts as (w_i + w_j)/2 times its area.
 
 ```rust
 use voronota_ltr::{Ball, RigidPose, TwoBody};
@@ -122,6 +122,7 @@ let areas: Vec<f64> = body.areas(&poses);
 With the `wgpu` feature, `GpuTwoBody` computes the same areas on the caller's `wgpu::Device`,
 in f32 and within about 0.1 % of the CPU. It runs natively or in a browser (WebGPU), where
 `areas` is awaited and never blocks. A pose the kernel can't hold is recomputed on the CPU.
+Weighted bodies work too.
 
 ```rust
 let gpu = voronota_ltr::GpuTwoBody::new(&device, &queue, body)?;

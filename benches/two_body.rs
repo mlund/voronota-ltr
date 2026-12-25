@@ -38,6 +38,12 @@ fn bench_two_body(c: &mut Criterion) {
             group.bench_function("gpu", |b| {
                 b.iter(|| pollster::block_on(gpu.areas(black_box(&poses))).unwrap());
             });
+            let weights: Vec<f64> = (0..balls.len()).map(|i| 0.5 + (i % 3) as f64).collect();
+            let weighted = body.clone().with_weights(&weights, &weights).unwrap();
+            let gpu = voronota_ltr::GpuTwoBody::new(device, queue, weighted).unwrap();
+            group.bench_function("gpu_weighted", |b| {
+                b.iter(|| pollster::block_on(gpu.areas(black_box(&poses))).unwrap());
+            });
         }
     }
     group.finish();

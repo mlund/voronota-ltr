@@ -3,7 +3,7 @@
 #![cfg(feature = "wgpu")]
 
 use proptest::prelude::*;
-use voronota_ltr::{Ball, GpuTwoBody, RigidPose, TwoBody, TwoBodyError};
+use voronota_ltr::{Ball, GpuTwoBody, RigidPose, TwoBody};
 
 mod fixture;
 use fixture::{device, protein};
@@ -13,12 +13,30 @@ fn gpu(body: &TwoBody) -> Option<GpuTwoBody> {
     Some(GpuTwoBody::new(device, queue, body.clone()).unwrap())
 }
 
+fn gpu_and_cpu(body: &TwoBody, poses: &[RigidPose]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let areas = pollster::block_on(gpu(body)?.areas(poses)).unwrap();
+    Some((areas, body.areas(poses)))
+}
+
+fn weighted_dimer(wa: &[f64], wb: &[f64]) -> TwoBody {
+    let (balls, selected) = protein();
+    TwoBody::new(&balls, &balls, &selected, &selected, 1.4)
+        .unwrap()
+        .with_weights(wa, wb)
+        .unwrap()
+}
+
 /// V1: |Δ| ≤ 1e-3·A + 0.05 Å².
 fn assert_close(gpu: &[f64], cpu: &[f64]) {
+    assert_close_weighted(gpu, cpu, 1.0);
+}
+
+/// W1: as V1, the absolute term scaled by the largest weight.
+fn assert_close_weighted(gpu: &[f64], cpu: &[f64], w_max: f64) {
     assert_eq!(gpu.len(), cpu.len());
     for (i, (g, c)) in gpu.iter().zip(cpu).enumerate() {
         assert!(
-            (g - c).abs() <= 1e-3 * c + 0.05,
+            (g - c).abs() <= 1e-3 * c + 0.05 * w_max,
             "pose {i}: GPU {g} vs CPU {c}"
         );
     }
@@ -63,6 +81,11 @@ fn poses(r: std::ops::Range<f64>) -> impl Strategy<Value = RigidPose> {
             (nq > 0.1 && nd > 0.1)
                 .then(|| RigidPose::new(q.map(|x| x / nq), d.map(|x| r * x / nd)).unwrap())
         })
+}
+
+/// One weight per ball, a third of them zero.
+fn weights(n: usize, max: f64) -> impl Strategy<Value = Vec<f64>> {
+    prop::collection::vec(prop_oneof![1 => Just(0.0), 2 => 0.0..max], n)
 }
 
 /// Two isolated probe-inflated spheres, R = 4.4 Å at d = 6 Å, meet on a
@@ -200,6 +223,36 @@ proptest! {
         let Some(gpu) = gpu(&body) else { return Ok(()) };
         assert_close(&pollster::block_on(gpu.areas(&poses)).unwrap(), &body.areas(&poses));
     }
+
+    /// W1/W2 on the protein. A and B weigh differently, so swapping them
+    /// shows, and the wider poses cull B balls, so misaligned weights do too.
+    #[test]
+    fn weighted_gpu_matches_cpu_on_protein(
+        poses in prop::collection::vec(poses(18.0..40.0), 32),
+        wa in weights(protein().0.len(), 1.0),
+        wb in weights(protein().0.len(), 5.0),
+    ) {
+        let body = weighted_dimer(&wa, &wb);
+        let Some((got, cpu)) = gpu_and_cpu(&body, &poses) else { return Ok(()) };
+        assert_close_weighted(&got, &cpu, 5.0);
+    }
+
+    /// W1/W2 on dense clusters.
+    #[test]
+    fn weighted_gpu_matches_cpu_on_dense_cluster(
+        poses in prop::collection::vec(poses(4.0..24.0), 16),
+        wa in weights(200, 5.0),
+        wb in weights(200, 1.0),
+    ) {
+        let (a, sa) = cluster(200, 1);
+        let (b, sb) = cluster(200, 2);
+        let body = TwoBody::new(&a, &b, &sa, &sb, 1.4)
+            .unwrap()
+            .with_weights(&wa, &wb)
+            .unwrap();
+        let Some((got, cpu)) = gpu_and_cpu(&body, &poses) else { return Ok(()) };
+        assert_close_weighted(&got, &cpu, 5.0);
+    }
 }
 
 /// V1/V2 in nanometres (CALVADOS' native unit): the kernel's fixed EPS
@@ -284,25 +337,116 @@ fn close_contour_points_are_not_merged() {
     );
 }
 
-// Invariant: a body with non-unit weights never runs on the GPU.
-#[test]
-fn gpu_refuses_a_weighted_body() {
-    let Some((device, queue)) = device() else {
-        return;
-    };
-    let (balls, selected) = protein();
-    let w: Vec<f64> = (0..balls.len()).map(|i| (i % 3) as f64 * 0.5).collect();
-    let body = TwoBody::new(&balls, &balls, &selected, &selected, 1.4)
-        .unwrap()
-        .with_weights(&w, &w)
-        .unwrap();
-    assert!(matches!(
-        GpuTwoBody::new(device, queue, body),
-        Err(TwoBodyError::WeightedUnsupported)
-    ));
+/// Protein dimer poses in contact, some with part of B culled.
+fn contact_poses() -> Vec<RigidPose> {
+    (0..8)
+        .map(|k| {
+            let k = f64::from(k);
+            fixture::pose([1.0, k, 0.5], 0.7 * k, [1.0, 0.2 * k, 0.4], 22.0 + k)
+        })
+        .collect()
 }
 
-/// Weights on unselected balls change nothing, so the GPU still takes them.
+/// The protein dimer's GPU and CPU areas at [`contact_poses`].
+fn dimer_areas(wa: &[f64], wb: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    gpu_and_cpu(&weighted_dimer(wa, wb), &contact_poses())
+}
+
+/// Weights are uploaded relative to the largest, so a uniform 2 runs the
+/// weighted kernel at unit weight: exactly twice the unweighted sum, but for
+/// the two shaders' codegen.
+#[test]
+fn uniform_weights_scale_the_unweighted_kernel() {
+    let n = protein().0.len();
+    let (one, two) = (vec![1.0; n], vec![2.0; n]);
+    let Some((plain, _)) = dimer_areas(&one, &one) else {
+        return;
+    };
+    let (doubled, _) = dimer_areas(&two, &two).unwrap();
+    assert!(plain.iter().any(|&a| a > 0.0), "{plain:?}");
+    for (d, p) in doubled.iter().zip(&plain) {
+        assert!((d - 2.0 * p).abs() <= 2e-5 * p, "{d} vs 2 × {p}");
+    }
+}
+
+// Invariant W6: every weight the CPU accepts works, though f32 can't hold it.
+#[test]
+fn weights_beyond_f32_range_match_the_cpu() {
+    let n = protein().0.len();
+    let ramp: Vec<f64> = (0..n).map(|i| (i % 4) as f64 / 3.0).collect();
+    for scale in [1e-300, 1e300] {
+        let w: Vec<f64> = ramp.iter().map(|w| w * scale).collect();
+        let Some((got, cpu)) = dimer_areas(&w, &w) else {
+            return;
+        };
+        assert!(cpu.iter().any(|&a| a > 0.0), "{cpu:?}");
+        assert_close_weighted(&got, &cpu, scale);
+    }
+}
+
+#[test]
+fn huge_weights_saturate_and_zero_weights_vanish() {
+    let n = protein().0.len();
+    let (huge, zero) = (vec![f64::MAX; n], vec![0.0; n]);
+    let Some((got, cpu)) = dimer_areas(&huge, &huge) else {
+        return;
+    };
+    assert!(cpu.contains(&f64::INFINITY), "{cpu:?}");
+    // The dimer's smallest face stays finite.
+    for (g, c) in got.iter().zip(&cpu) {
+        // Any g is within an infinite tolerance, so compare infinities exactly.
+        let close = c.is_finite() && (g - c).abs() <= 1e-3 * c;
+        assert!(g == c || close, "{got:?} vs {cpu:?}");
+    }
+    let (got, _) = dimer_areas(&zero, &zero).unwrap();
+    assert!(got.iter().all(|&a| a == 0.0), "{got:?}");
+}
+
+/// W1: a heavy ball far away sets the weight scale, yet the light contact keeps
+/// its area, also when its relative weight underflows f32.
+#[test]
+fn distant_heavy_ball_keeps_a_light_contact() {
+    let a = [Ball::new(0.0, 0.0, 0.0, 3.0)];
+    let b = [
+        Ball::new(6.0, 0.0, 0.0, 3.0),
+        Ball::new(100.0, 0.0, 0.0, 3.0),
+    ];
+    let plain = TwoBody::new(&a, &b, &[true], &[true; 2], 1.4).unwrap();
+    let pose = [RigidPose::new([1.0, 0.0, 0.0, 0.0], [0.0; 3]).unwrap()];
+    for heavy in [1e20, 1e37, 1e40, 1e100, f64::MAX] {
+        let body = plain.clone().with_weights(&[1.0], &[1.0, heavy]).unwrap();
+        let Some((got, cpu)) = gpu_and_cpu(&body, &pose) else {
+            return;
+        };
+        assert!((cpu[0] - std::f64::consts::PI * 10.36).abs() < 1e-9);
+        assert!(
+            (got[0] - cpu[0]).abs() <= 1e-3 * cpu[0],
+            "{heavy:e}: {got:?} vs {cpu:?}"
+        );
+    }
+}
+
+// Invariant W4: a huge weight on an unselected ball must not set the scale,
+// which would round the selected ones to zero.
+#[test]
+fn unselected_weights_do_not_set_the_scale() {
+    let (_, selected) = protein();
+    let w: Vec<f64> = (0..selected.len())
+        .map(|i| {
+            if selected[i] {
+                0.5 + (i % 3) as f64
+            } else {
+                1e300
+            }
+        })
+        .collect();
+    let Some((got, cpu)) = dimer_areas(&w, &w) else {
+        return;
+    };
+    assert_close_weighted(&got, &cpu, 2.5);
+}
+
+/// Weights on unselected balls change nothing: the body stays unweighted.
 #[test]
 fn gpu_accepts_unselected_weights() {
     let Some((device, queue)) = device() else {
