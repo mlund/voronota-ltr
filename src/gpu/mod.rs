@@ -25,6 +25,9 @@ const STORAGE_BUFFERS: u32 = 5;
 /// Poses per dispatch at most: short enough for any driver watchdog. The
 /// device's binding limit may lower it.
 const MAX_BATCH: usize = 1 << 16;
+/// A weight this far below the largest is left to the CPU. Well above f32's
+/// 1e-38 underflow, so that its product with a small face is safe too.
+const MIN_RELATIVE_WEIGHT: f64 = 1e-30;
 /// Workgroups per dispatch dimension, WebGPU's guaranteed minimum.
 const MAX_GROUPS_X: u32 = 65_535;
 
@@ -52,10 +55,10 @@ struct GpuPose {
 
 /// [`TwoBody`] whose areas are computed on a GPU.
 ///
-/// Results agree with [`TwoBody::areas`] to f32 rounding, which for a weighted
-/// body is relative to its largest selected weight. A pose the kernel
-/// can't hold (too many B balls near A, or too complex a contact face) is
-/// recomputed on the CPU, so no area is ever truncated.
+/// Results agree with [`TwoBody::areas`] to f32 rounding. A pose the kernel
+/// can't hold (too many B balls near A, too complex a contact face, or weights
+/// spanning more than f32's range) is recomputed on the CPU, so no area is
+/// ever truncated.
 pub struct GpuTwoBody {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -368,7 +371,8 @@ fn a_index(body: &TwoBody) -> (Vec<u32>, u32) {
 }
 
 /// `[A weights][B weights]` relative to the largest, and that largest weight;
-/// None if unweighted. Relative, since a valid f64 weight may overflow f32.
+/// None if unweighted. Relative, since a valid f64 weight may overflow f32; one
+/// that would underflow instead is −1, which defers its contacts to the CPU.
 fn relative_weights(body: &TwoBody) -> Option<(Vec<f32>, f64)> {
     if !body.is_weighted() {
         return None;
@@ -381,7 +385,11 @@ fn relative_weights(body: &TwoBody) -> Option<(Vec<f32>, f64)> {
     };
     let largest = picks().fold(0.0, f64::max);
     let scale = if largest > 0.0 { largest } else { 1.0 };
-    Some((picks().map(|w| (w / scale) as f32).collect(), scale))
+    let relative = |w: f64| match w / scale {
+        r if w > 0.0 && r < MIN_RELATIVE_WEIGHT => -1.0,
+        r => r as f32,
+    };
+    Some((picks().map(relative).collect(), scale))
 }
 
 /// The kernel with its array sizes; the shader declares none of its own.

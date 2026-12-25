@@ -394,10 +394,36 @@ fn huge_weights_saturate_and_zero_weights_vanish() {
     assert!(cpu.contains(&f64::INFINITY), "{cpu:?}");
     // The dimer's smallest face stays finite.
     for (g, c) in got.iter().zip(&cpu) {
-        assert!(g == c || (g - c).abs() <= 1e-3 * c, "{got:?} vs {cpu:?}");
+        // Any g is within an infinite tolerance, so compare infinities exactly.
+        let close = c.is_finite() && (g - c).abs() <= 1e-3 * c;
+        assert!(g == c || close, "{got:?} vs {cpu:?}");
     }
     let (got, _) = dimer_areas(&zero, &zero).unwrap();
     assert!(got.iter().all(|&a| a == 0.0), "{got:?}");
+}
+
+/// W1: a heavy ball far away sets the weight scale, yet the light contact keeps
+/// its area, also when its relative weight underflows f32.
+#[test]
+fn distant_heavy_ball_keeps_a_light_contact() {
+    let a = [Ball::new(0.0, 0.0, 0.0, 3.0)];
+    let b = [
+        Ball::new(6.0, 0.0, 0.0, 3.0),
+        Ball::new(100.0, 0.0, 0.0, 3.0),
+    ];
+    let plain = TwoBody::new(&a, &b, &[true], &[true; 2], 1.4).unwrap();
+    let pose = [RigidPose::new([1.0, 0.0, 0.0, 0.0], [0.0; 3]).unwrap()];
+    for heavy in [1e20, 1e37, 1e40, 1e100, f64::MAX] {
+        let body = plain.clone().with_weights(&[1.0], &[1.0, heavy]).unwrap();
+        let Some((got, cpu)) = gpu_and_cpu(&body, &pose) else {
+            return;
+        };
+        assert!((cpu[0] - std::f64::consts::PI * 10.36).abs() < 1e-9);
+        assert!(
+            (got[0] - cpu[0]).abs() <= 1e-3 * cpu[0],
+            "{heavy:e}: {got:?} vs {cpu:?}"
+        );
+    }
 }
 
 // Invariant W4: a huge weight on an unselected ball must not set the scale,

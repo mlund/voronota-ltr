@@ -25,7 +25,8 @@ const OUTSIDE: u32 = 1u;
 
 // A flagged pose's output is −flag, which the host recomputes on the CPU.
 const FLAG_INTERFACE: u32 = 1u;
-// A pair outgrew its contour or neighbour list, or was too degenerate for f32.
+// A pair outgrew its contour or neighbour list, or its geometry or weights are
+// beyond f32.
 const FLAG_PAIR: u32 = 2u;
 
 struct Params {

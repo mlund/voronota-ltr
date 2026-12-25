@@ -5,7 +5,8 @@
 // `contacts.wgsl`'s weight hooks for a weighted body. A separate source, as
 // any mention of the binding would oblige unweighted bodies to bind it too.
 
-// [A weights][B weights], relative to the largest so sums can't overflow f32.
+// [A weights][B weights], relative to the largest so sums can't overflow f32;
+// negative if too small for f32 on that scale.
 @group(0) @binding(6) var<storage, read> weights: array<f32>;
 
 // Weights of the balls in iface.
@@ -16,7 +17,14 @@ fn keep_weight(slot: u32, i: u32) {
     iface_weight[slot] = weights[arrayLength(&a_balls) + i];
 }
 
-// The face between A ball ai and iface[j] counts by its balls' mean weight.
+// The face between A ball ai and iface[j] counts by its balls' mean weight. If
+// f32 can't hold a weight, the pair is deferred to the CPU.
 fn weigh(area: f32, ai: u32, j: u32) -> f32 {
-    return 0.5 * (weights[ai] + iface_weight[j]) * area;
+    let wa = weights[ai];
+    let wb = iface_weight[j];
+    if area > 0.0 && min(wa, wb) < 0.0 {
+        defer = true;
+        return 0.0;
+    }
+    return 0.5 * (wa + wb) * area;
 }

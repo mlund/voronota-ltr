@@ -122,7 +122,7 @@ let areas: Vec<f64> = body.areas(&poses);
 With the `wgpu` feature, `GpuTwoBody` computes the same areas on the caller's `wgpu::Device`,
 in f32 and within about 0.1 % of the CPU. It runs natively or in a browser (WebGPU), where
 `areas` is awaited and never blocks. A pose the kernel can't hold is recomputed on the CPU.
-Weighted bodies work too; their rounding error is relative to the largest selected weight.
+Weighted bodies work too.
 
 ```rust
 let gpu = voronota_ltr::GpuTwoBody::new(&device, &queue, body)?;
